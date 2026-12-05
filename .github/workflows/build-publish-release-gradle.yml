@@ -28,6 +28,18 @@ on:
         required: false
         default: ""
         description: "Optional bash command run in the repository root before the Gradle build, e.g. to initialize submodules or generate sources. Leave empty to skip."
+      require-version-change:
+        type: boolean
+        required: false
+        default: true
+        description: "Whether a push must change the project version before anything is built, published or released. The version is the 'version' (and 'snapshot') of the root gradle.properties, compared between the pushed commit and the commit before the push. Manual runs, pushes without a usable previous commit, unreadable versions and SNAPSHOT versions always run. Set to false to run on every trigger."
+    outputs:
+      version-changed:
+        description: "'true' when the run was required (version changed, or the check could not rule a change out), 'false' when the version was unchanged. Empty when require-version-change is false."
+        value: ${{ jobs.detect.outputs.changed }}
+      ran:
+        description: "'true' when the build, publish and release job ran, empty when it was skipped."
+        value: ${{ jobs.build_publish_release.outputs.ran }}
     secrets:
       SLNE_RELEASES_REPO_USERNAME:
         required: true
@@ -35,20 +47,127 @@ on:
       SLNE_RELEASES_REPO_PASSWORD:
         required: true
         description: "Password used by Gradle to publish to the SLNE releases repository."
+      WEAVER_TOKEN:
+        required: false
+        description: "Token for the weaver registry, used by builds that publish npm packages or protos there."
 
 env:
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
   SLNE_RELEASES_REPO_USERNAME: ${{ secrets.SLNE_RELEASES_REPO_USERNAME }}
   SLNE_RELEASES_REPO_PASSWORD: ${{ secrets.SLNE_RELEASES_REPO_PASSWORD }}
+  WEAVER_TOKEN: ${{ secrets.WEAVER_TOKEN }}
 
 permissions:
   contents: write
 
 jobs:
+  detect:
+    name: Detect version change
+    if: ${{ inputs.require-version-change }}
+    runs-on: self-hosted
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+      reason: ${{ steps.detect.outputs.reason }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 1
+
+      - name: Compare the project version with the previous commit
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Records the decision and ends the step. changed=true runs the build.
+          decide() {
+            echo "changed=$1" >> "$GITHUB_OUTPUT"
+            echo "reason=$2" >> "$GITHUB_OUTPUT"
+            echo "Version check: changed=$1 ($2)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 0
+          }
+
+          # Reads gradle.properties from stdin and prints the version the build resolves, that is
+          # 'version' plus '-SNAPSHOT' when 'snapshot' is true. Prints nothing without a 'version'.
+          effective_version() {
+            tr -d '\r' | awk '
+              /^[ \t]*[#!]/ { next }
+              match($0, /^[ \t]*(version|snapshot)[ \t]*[=:][ \t]*/) {
+                key = $0
+                sub(/^[ \t]*/, "", key)
+                sub(/[ \t]*[=:].*$/, "", key)
+                value = substr($0, RLENGTH + 1)
+                sub(/[ \t]+$/, "", value)
+                values[key] = value
+              }
+              END {
+                version = values["version"]
+                if (version == "") exit
+                if (values["snapshot"] == "true" && version !~ /SNAPSHOT/) version = version "-SNAPSHOT"
+                print version
+              }'
+          }
+
+          # Every case below that cannot prove an unchanged version runs the build, so a needed
+          # publish is never skipped silently.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            decide true "manual run"
+          fi
+
+          if [ "$EVENT_NAME" != "push" ]; then
+            decide true "event '$EVENT_NAME' has no previous commit to compare with"
+          fi
+
+          if [ -z "$BEFORE_SHA" ] || [[ "$BEFORE_SHA" =~ ^0+$ ]]; then
+            decide true "no previous commit (new branch)"
+          fi
+
+          if ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 --quiet origin "$BEFORE_SHA" 2>/dev/null || true
+          fi
+
+          if ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            decide true "previous commit $BEFORE_SHA is not available (force push)"
+          fi
+
+          current=$(git show "$HEAD_SHA:gradle.properties" 2>/dev/null | effective_version || true)
+          previous=$(git show "$BEFORE_SHA:gradle.properties" 2>/dev/null | effective_version || true)
+
+          if [ -z "$current" ]; then
+            decide true "gradle.properties has no version at $HEAD_SHA"
+          fi
+
+          if [ -z "$previous" ]; then
+            decide true "gradle.properties has no version at the previous commit"
+          fi
+
+          if [ "$current" != "$previous" ]; then
+            decide true "version changed from $previous to $current"
+          fi
+
+          if [[ "$current" == *SNAPSHOT* ]]; then
+            decide true "SNAPSHOT version $current is published on every push"
+          fi
+
+          decide false "version $current is unchanged"
+
   build_publish_release:
     name: Build, Publish and Release
+    needs: detect
+    if: ${{ !cancelled() && !failure() && (!inputs.require-version-change || needs.detect.outputs.changed == 'true') }}
     runs-on: self-hosted
     timeout-minutes: 30
+    outputs:
+      ran: "true"
     concurrency:
       group: build-publish-release-${{ github.ref }}
       cancel-in-progress: false
