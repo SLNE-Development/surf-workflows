@@ -241,11 +241,14 @@ jobs:
       - name: Determine release options
         shell: bash
         run: |
+          RELEASE_VERSION="$VERSION"
           if [ "$SNAPSHOT_FLAG" = "true" ]; then
+            RELEASE_VERSION="$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
             echo "PRERELEASE=true" >> "$GITHUB_ENV"
           else
             echo "PRERELEASE=false" >> "$GITHUB_ENV"
           fi
+          echo "RELEASE_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
 
           if [ "$SNAPSHOT_FLAG" = "true" ] || [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
             echo "MAKE_LATEST=false" >> "$GITHUB_ENV"
@@ -291,14 +294,32 @@ jobs:
           echo "$JAR_FILES"
 
       - name: Create GitHub Release
+        id: release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.VERSION }}
-          name: Release ${{ env.VERSION }}
-          draft: false
+          tag_name: v${{ env.RELEASE_VERSION }}
+          name: Release ${{ env.RELEASE_VERSION }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ env.PRERELEASE == 'true' }}
           prerelease: ${{ env.PRERELEASE }}
           make_latest: ${{ env.MAKE_LATEST }}
           files: ${{ env.JAR_FILES }}
+          fail_on_unmatched_files: true
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish GitHub Prerelease
+        if: ${{ env.PRERELEASE == 'true' }}
+        uses: actions/github-script@v8
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+        with:
+          script: |
+            await github.rest.repos.updateRelease({
+              ...context.repo,
+              release_id: Number(process.env.RELEASE_ID),
+              draft: false,
+              prerelease: true,
+              make_latest: 'false',
+            });
